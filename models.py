@@ -1,4 +1,10 @@
 """
+ADAPTED FOR THE BACHELOR THESIS "LLM-as-a-Judge for Legal RAG Evaluation" (Marco Barros Falcon, WU).
+Original: Philipp Krupalek, RAG-for-Austrian-Tax-Law (Krupalek 2026),
+https://github.com/philippkrupalek/RAG-for-Austrian-Tax-Law, commit c589a76.
+Changed in this file: One SourceType per law; citations name the law; ids for a Ziffer directly under a §.
+Every changed place is marked with "THESIS CHANGE"; the full list is in README_ADAPTATION.md.
+--- original header follows ---
 models.py - data models für UStG RAG
 
 data structures:
@@ -18,6 +24,27 @@ class SourceType(str, Enum):
     USTG = "UStG"
     ANHANG = "Anhang"
     USTR = "UStR"
+    # THESIS CHANGE (multi-law): the other statutes of the thesis corpus.
+    # Each law is its own source, so "§ 4 EStG" (id "estg:4") and
+    # "§ 4 UStG" (id "ustg:4") are different chunks.
+    ESTG = "EStG"
+    KSTG = "KStG"
+    GRESTG = "GrEStG"
+    BAO = "BAO"
+    UGB = "UGB"
+    ASVG = "ASVG"
+    ABGB = "ABGB"
+    KOMMSTG = "KommStG"
+    NOVAG = "NoVAG"
+    RKSV = "RKSV"
+    SACHBEZUGSVO = "SachbezugsVO"
+    INVPRG = "InvPrG"
+
+    @property
+    def is_statute(self) -> bool:
+        """True for every law text (everything except the UStR guidelines).
+        Replaces the original checks "source in (USTG, ANHANG)"."""
+        return self != SourceType.USTR
 
 
 class ChunkLevel(str, Enum):
@@ -68,6 +95,10 @@ class LegalReference:
         parts = [prefix, self.paragraph]
         if self.absatz:
             parts.append(self.absatz)
+        elif self.ziffer:
+            # THESIS CHANGE: Ziffer directly under a § (no Absatz), e.g.
+            # "§ 23 Z 1 EStG". "0" keeps the id different from "§ 23 Abs. 1".
+            parts.append("0")
         if self.ziffer:
             parts.append(self.ziffer)
         if self.litera:
@@ -109,8 +140,11 @@ class LegalReference:
         
         if self.source == SourceType.ANHANG:
             parts.append("Anhang UStG 1994")
-        else:
+        elif self.source == SourceType.USTG:
             parts.append("UStG 1994")
+        else:
+            # THESIS CHANGE: name the law the chunk comes from
+            parts.append(self.source.value)
         
         return " ".join(parts)
     
@@ -169,9 +203,13 @@ class LegalChunk:
     @property
     def search_text(self) -> str:
         """Text for Embedding/BM25 enriched with context"""
-        if self.text_with_context:
-            return self.text_with_context
-        return self.text
+        text = self.text_with_context or self.text
+        # THESIS CHANGE (multi-law): put the citation in front of statute
+        # chunks. With one law this was not needed; with 13 laws it is the
+        # only place where "EStG" vs. "UStG" appears in the indexed text.
+        if self.source_type.is_statute:
+            return f"{self.citation}: {text}"
+        return text
     
     def to_context_string(self) -> str:
         """Formatting chunk for LLM context"""
@@ -252,9 +290,12 @@ class ChunkStore:
     
     def get(self, chunk_id: str) -> Optional[LegalChunk]:
         return self.chunks.get(chunk_id)
-    def get_by_paragraph(self, para: str) -> List[LegalChunk]:
+    def get_by_paragraph(self, para: str, sources=None) -> List[LegalChunk]:
+        # THESIS CHANGE: optional filter by law (sources = set of SourceType),
+        # because the same § number exists in several laws.
         ids = self._by_paragraph.get(para, [])
-        return [self.chunks[i] for i in ids if i in self.chunks]
+        return [self.chunks[i] for i in ids if i in self.chunks
+                and (not sources or self.chunks[i].source_type in sources)]
     def get_by_source(self, source: SourceType) -> List[LegalChunk]:
         ids = self._by_source.get(source, [])
         return [self.chunks[i] for i in ids if i in self.chunks]

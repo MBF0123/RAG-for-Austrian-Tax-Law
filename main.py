@@ -1,4 +1,10 @@
 """
+ADAPTED FOR THE BACHELOR THESIS "LLM-as-a-Judge for Legal RAG Evaluation" (Marco Barros Falcon, WU).
+Original: Philipp Krupalek, RAG-for-Austrian-Tax-Law (Krupalek 2026),
+https://github.com/philippkrupalek/RAG-for-Austrian-Tax-Law, commit c589a76.
+Changed in this file: Loads the thesis corpus; --model ollama; Apple GPU.
+Every changed place is marked with "THESIS CHANGE"; the full list is in README_ADAPTATION.md.
+--- original header follows ---
 UStG RAG System
 
 Setup:
@@ -43,6 +49,10 @@ def get_device() -> str:
                 return 'cuda'
         except:
             pass
+    # THESIS CHANGE: use the Apple-Silicon GPU on a Mac
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        print("Apple GPU (mps)")
+        return 'mps'
     print("CPU")
     return 'cpu'
 
@@ -54,7 +64,10 @@ DEVICE = get_device()
 from config import (
     USTG_RTF_PATH, ANHANG_RTF_PATH, USTR_XML_PATH,
     EMBEDDING_MODEL,
+    LAW_PDF_PATHS,   # THESIS CHANGE
 )
+
+from parsers import load_thesis_corpus   # THESIS CHANGE
 
 
 # main
@@ -62,14 +75,19 @@ from config import (
 def main():
 # Argument parsing
     parser = argparse.ArgumentParser(description="UStG RAG v2.0")
-    parser.add_argument('--model', choices=['deepseek', 'llama'], default='deepseek',
-                       help='LLM für Antwortgenerierung (default: deepseek)')
+    # THESIS CHANGE: 'ollama' (WU server, see config.WU_OLLAMA) added and made the default
+    parser.add_argument('--model', choices=['ollama', 'deepseek', 'llama'], default='ollama',
+                       help='LLM für Antwortgenerierung (default: ollama)')
     args = parser.parse_args()
     
 # Select model config
-    from config import DEEPSEEK_V3, LLAMA_8B
+    from config import DEEPSEEK_V3, LLAMA_8B, WU_OLLAMA
     
-    if args.model == 'llama':
+    if args.model == 'ollama':
+        model_config = WU_OLLAMA
+        api_key_env = "RAG_LLM_API_KEY"
+        os.environ.setdefault(api_key_env, WU_OLLAMA.default_api_key)
+    elif args.model == 'llama':
         model_config = LLAMA_8B
         api_key_env = "GROQ_API_KEY"
     else:
@@ -91,22 +109,12 @@ def main():
     print("parse sources")
     print("=" * 70)
     
-    from parsers import parse_all_sources
-    
-# Report file status
-    print(f"   UStG:   {USTG_RTF_PATH} {'✅' if USTG_RTF_PATH.exists() else '❌ NICHT GEFUNDEN'}")
-    print(f"   Anhang: {ANHANG_RTF_PATH} {'✅' if ANHANG_RTF_PATH.exists() else '❌ NICHT GEFUNDEN'}")
-    print(f"   UStR:   {USTR_XML_PATH} {'✅' if USTR_XML_PATH.exists() else '❌ NICHT GEFUNDEN'}")
-    
-    if not USTR_XML_PATH.exists():
-        print("\n   UStR not found!")
-        print("   → UStR-Chunks missing, no guidelines/judication")
-    
-    store = parse_all_sources(
-        ustg_path=str(USTG_RTF_PATH) if USTG_RTF_PATH.exists() else None,
-        anhang_path=str(ANHANG_RTF_PATH) if ANHANG_RTF_PATH.exists() else None,
-        ustr_path=str(USTR_XML_PATH) if USTR_XML_PATH.exists() else None,
-    )
+# THESIS CHANGE: 13 statutes (PDF) + Anhang instead of UStG (RTF) + Anhang + UStR
+    for law, path in LAW_PDF_PATHS.items():
+        print(f"   {law:13} {path} {'✅' if path.exists() else '❌ NICHT GEFUNDEN'}")
+    print(f"   Anhang:       {ANHANG_RTF_PATH} {'✅' if ANHANG_RTF_PATH.exists() else '❌ NICHT GEFUNDEN'}")
+
+    store = load_thesis_corpus()
     
     if store.size == 0:
         print("\n no chunks found!")
@@ -257,9 +265,7 @@ def main():
                 for r in results:
                     dist[r.chunk.source_type.value] += 1
                 print(f"SOURCES ({len(results)}):")
-                print(f"   UStG: {dist.get('UStG', 0)} | "
-                      f"Anhang: {dist.get('Anhang', 0)} | "
-                      f"UStR: {dist.get('UStR', 0)}")
+                print(f"   {dict(dist)}")   # THESIS CHANGE: one count per law
                 
                 for r in results:
                     boost = f" [{r.boost_reason}]" if r.boost_reason else ""

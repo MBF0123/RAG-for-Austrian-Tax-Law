@@ -1,4 +1,10 @@
 """
+ADAPTED FOR THE BACHELOR THESIS "LLM-as-a-Judge for Legal RAG Evaluation" (Marco Barros Falcon, WU).
+Original: Philipp Krupalek, RAG-for-Austrian-Tax-Law (Krupalek 2026),
+https://github.com/philippkrupalek/RAG-for-Austrian-Tax-Law, commit c589a76.
+Changed in this file: References are tied to the law named in the question; VAT-specific rules removed.
+Every changed place is marked with "THESIS CHANGE"; the full list is in README_ADAPTATION.md.
+--- original header follows ---
 retriever.py _ Hybrid Retrieval für UStG RAG
 
 -) Reference Extraction: §§/Art from query
@@ -76,7 +82,54 @@ class ReferenceExtractor:
             if detail['abs'] is not None:
                 result['details'].append(detail)
         
+        # THESIS CHANGE (multi-law): which law does each cited § belong to?
+        result['para_sources'] = ReferenceExtractor.assign_laws(query)
+        for art in result['artikel']:
+            result['para_sources'][art] = {SourceType.ANHANG}
+
         return result
+
+    # THESIS CHANGE (multi-law): abbreviations of the laws in the corpus.
+    # Only the names of the laws, no topic keywords.
+    LAW_ABBREVIATIONS = {
+        'EStG': SourceType.ESTG, 'UStG': SourceType.USTG, 'KStG': SourceType.KSTG,
+        'GrEStG': SourceType.GRESTG, 'BAO': SourceType.BAO, 'UGB': SourceType.UGB,
+        'ASVG': SourceType.ASVG, 'ABGB': SourceType.ABGB, 'KommStG': SourceType.KOMMSTG,
+        'NoVAG': SourceType.NOVAG, 'RKSV': SourceType.RKSV, 'RKS-V': SourceType.RKSV,
+        'SachbezugsVO': SourceType.SACHBEZUGSVO, 'Sachbezugswerte-V': SourceType.SACHBEZUGSVO,
+        'Sachbezugswerteverordnung': SourceType.SACHBEZUGSVO, 'InvPrG': SourceType.INVPRG,
+    }
+    PAT_LAW = re.compile(r'\b(' + '|'.join(
+        re.escape(k) for k in sorted(LAW_ABBREVIATIONS, key=len, reverse=True)) + r')\b')
+
+    @staticmethod
+    def assign_laws(query: str) -> Dict[str, Set[SourceType]]:
+        """THESIS CHANGE (multi-law). The same § number exists in several laws
+        (§ 4 EStG, § 4 UStG, § 4 KStG ...). For every "§ N" in the query, find
+        the law it belongs to: the law named right after it (before the next
+        "§"), otherwise the last law named before it. Same rule as
+        parse_citations() in judge-evaluation/scripts/02b_extract_paragraphs.py.
+        Returns {paragraph: set of laws}; an empty set means "law not named"."""
+        laws = [(m.start(), ReferenceExtractor.LAW_ABBREVIATIONS[m.group(1)])
+                for m in ReferenceExtractor.PAT_LAW.finditer(query)]
+        nums = list(ReferenceExtractor.PAT_PARA.finditer(query))
+        assigned: Dict[str, Set[SourceType]] = {}
+        for i, m in enumerate(nums):
+            end = nums[i + 1].start() if i + 1 < len(nums) else len(query)
+            after = [law for pos, law in laws if m.end() <= pos < end]
+            before = [law for pos, law in laws if pos < m.start()]
+            law = after[0] if after else (before[-1] if before else None)
+            assigned.setdefault(m.group(1), set())
+            if law:
+                assigned[m.group(1)].add(law)
+        return assigned
+
+    @staticmethod
+    def law_matches(chunk: LegalChunk, refs: Dict) -> bool:
+        """THESIS CHANGE (multi-law). True if the chunk's law fits the law the
+        query named for this § (or if the query named no law for it)."""
+        sources = refs.get('para_sources', {}).get(chunk.ref.paragraph)
+        return not sources or chunk.source_type in sources
     
     @staticmethod
     def is_eu_relevant(query: str) -> bool:
@@ -174,14 +227,9 @@ class BM25Index:
         scores.sort(key=lambda x: x[1], reverse=True)
         return scores[:top_k]
     
-    _LEGAL_BIGRAMS = [
-        'vorsteuerabzug', 'steuerschuld', 'reverse charge', 'innergemeinschaftlich',
-        'steuerpflicht', 'steuerbefreiung', 'leistungsempfänger', 'leistungserbringer',
-        'unrichtiger steuerausweis', 'unberechtigter steuerausweis',
-        'steuerschuld kraft rechnungslegung', 'sollbesteuerung', 'istbesteuerung',
-        'vorsteuerberichtigung', 'eigenverbrauch', 'bauleistung', 'subunternehmer',
-        'dreiecksgeschäft', 'konsignationslager', 'fernverkauf', 'versandhandel',
-    ]
+    # THESIS CHANGE (VAT rule removed): _LEGAL_BIGRAMS, a list of 21 VAT terms
+    # ("reverse charge", "unrichtiger steuerausweis", ...) whose words were
+    # glued together before tokenising.
 
     _STOPWORDS = frozenset({
         'z', 'a', 'zu', 'in', 'an', 'am', 'im', 'um', 'auf', 'ab', 'aus',
@@ -196,9 +244,6 @@ class BM25Index:
         text_lower = text.lower()
 
         remaining = text_lower
-        for compound in sorted(self._LEGAL_BIGRAMS, key=len, reverse=True):
-            if compound in remaining:
-                remaining = remaining.replace(compound, compound.replace(' ', '_'))
 
         raw = re.findall(r'§\s*\d+[a-z]?|\d+[a-z]?|[a-zäöüß_]+', remaining)
         tokens = []
@@ -429,6 +474,10 @@ class HybridRetriever:
             r for r in candidates
             if r.chunk.ref.level != ChunkLevel.PARAGRAPH
             or r.chunk.source_type == SourceType.USTR
+            # THESIS CHANGE: keep a §-level chunk that has no Abs/Z children.
+            # In the UStG every § has Absätze; in other laws (ABGB, UGB, ...)
+            # many §§ are a single sentence and the §-level chunk IS the text.
+            or not r.chunk.children_ids
         ]
         filtered = pre_filter - len(candidates)
         if filtered:
@@ -444,9 +493,16 @@ class HybridRetriever:
             for para in explicit_paras:
                 para_injected = 0
                 # Sort by level with Abs first, then Z, then lit, so Abs-level chunks get injected before the limit is hit
-                para_chunks = [c for c in self.store.get_by_paragraph(para)
-                               if c.ref.level != ChunkLevel.PARAGRAPH
-                               and c.source_type in (SourceType.USTG, SourceType.ANHANG)
+                # THESIS CHANGE (multi-law): inject only from the law the query
+                # names for this §. If no law is named ("§ 7" alone), nothing is
+                # injected (the § exists in up to 13 laws); chunks already found
+                # by the search are still boosted in step 5.
+                para_sources = refs['para_sources'].get(para)
+                if not para_sources:
+                    continue
+                para_chunks = [c for c in self.store.get_by_paragraph(para, para_sources)
+                               if (c.ref.level != ChunkLevel.PARAGRAPH or not c.children_ids)
+                               and c.source_type.is_statute
                                and c.chunk_id not in candidate_ids]
                 level_order = {ChunkLevel.ABSATZ: 0, ChunkLevel.ZIFFER: 1, ChunkLevel.LITERA: 2}
                 para_chunks.sort(key=lambda c: level_order.get(c.ref.level, 3))
@@ -465,63 +521,17 @@ class HybridRetriever:
                     injected += 1
                     para_injected += 1
             if injected:
-                print(f"   💉 Injected {injected} UStG chunks (Abs+) for §§ {list(explicit_paras)}")
+                print(f"   💉 Injected {injected} statute chunks (Abs+) for §§ {list(explicit_paras)}")
 
-        # Step 4c: Topic-keyword injection (implicit § references) when query mentions a legal topic but no explicit § is given, inject all sub-chunks from the most likely paragraph. §3a has 16 Absätze
-        if not explicit_paras:
-            TOPIC_PARA_MAP = {
-                'leistungsort': ['3a'],
-                'ort der leistung': ['3a'],
-                'ort der sonstigen leistung': ['3a'],
-                'ort der lieferung': ['3'],
-                'lieferort': ['3'],
-                'steuerbefreiung': ['6'],
-                'befreit': ['6'],
-                'steuerfrei': ['6'],
-                'bemessungsgrundlage': ['4'],
-                'kleinunternehmer': ['6'],
-                'reihengeschäft': ['3'],
-                'werklieferung': ['3'],
-                'eigenverbrauch': ['3a', '1'],
-                'differenzbesteuerung': ['24'],
-                'steuerschuldnerschaft': ['19'],
-            }
-            query_lower = query.lower()
-            topic_paras = set()
-            for keyword, paras in TOPIC_PARA_MAP.items():
-                if keyword in query_lower:
-                    topic_paras.update(paras)
-            if topic_paras:
-                candidate_ids = {r.chunk_id for r in candidates}
-                topic_injected = 0
-                for para in topic_paras:
-                    # Include ALL sub-levels (Abs, Z, lit), bc §3a needs Abs.9, 11, 12, 13 which are deep in the hierarchy
-                    para_chunks = [c for c in self.store.get_by_paragraph(para)
-                                   if c.ref.level != ChunkLevel.PARAGRAPH
-                                   and c.source_type in (SourceType.USTG, SourceType.ANHANG)
-                                   and c.chunk_id not in candidate_ids]
-                    level_order = {ChunkLevel.ABSATZ: 0, ChunkLevel.ZIFFER: 1, ChunkLevel.LITERA: 2}
-                    para_chunks.sort(key=lambda c: level_order.get(c.ref.level, 3))
-                    # §3a has 16 Absätze need at least 20 slots
-                    max_inject = 20
-                    for chunk in para_chunks[:max_inject]:
-                        result_obj = RetrievalResult(
-                            chunk=chunk,
-                            dense_score=0.0,
-                            sparse_score=0.0,
-                            combined_score=0.05,
-                        )
-                        candidates.append(result_obj)
-                        candidate_ids.add(chunk.chunk_id)
-                        topic_injected += 1
-                if topic_injected:
-                    print(f"   🏷️ Topic-injected {topic_injected} chunks for §§ {list(topic_paras)}")
+        # THESIS CHANGE (VAT rule removed): "Step 4c: Topic-keyword injection".
+        # It mapped 15 VAT keywords to UStG paragraphs (e.g. "leistungsort" ->
+        # § 3a, "kleinunternehmer" -> § 6) and injected all their chunks.
 
         # Step 5: Boost explicit refs + UStR coupling
         candidates = self._apply_boosts(candidates, refs, eu_relevant)
 
-        # Step 5b: Keyword-based boost for § 3a Absätze
-        candidates = self._apply_keyword_boost_3a(query, candidates)
+        # THESIS CHANGE (VAT rule removed): "Step 5b: Keyword-based boost for
+        # § 3a Absätze" (about 70 keywords mapped to 9 Absätze of § 3a UStG).
 
         # Step 6: Reranking with Cross-Encoder when activated
         if use_reranking:
@@ -690,7 +700,9 @@ class HybridRetriever:
             chunk = result.chunk
             boosts = []
 
-            if chunk.source_type in (SourceType.USTG, SourceType.ANHANG):
+            # THESIS CHANGE (multi-law): any statute, and only the law the query named
+            law_ok = self.ref_extractor.law_matches(chunk, refs)
+            if chunk.source_type.is_statute and law_ok:
                 if chunk.ref.paragraph in explicit_paras:
                     result.combined_score *= self.EXPLICIT_REF_BOOST
                     boosts.append("explicit_§")
@@ -699,7 +711,7 @@ class HybridRetriever:
                     result.combined_score *= self.EXPLICIT_REF_BOOST
                     boosts.append("explicit_art")
 
-            if chunk.source_type in (SourceType.USTG, SourceType.ANHANG):
+            if chunk.source_type.is_statute and law_ok:   # THESIS CHANGE (multi-law)
                 for detail in details:
                     if (chunk.ref.paragraph == detail['para'] and
                         chunk.ref.absatz == detail.get('abs') and
@@ -726,132 +738,6 @@ class HybridRetriever:
 
             if boosts:
                 result.boost_reason = ", ".join(boosts)
-
-        return candidates
-
-    # § 3a Keyword Boost 
-    KEYWORD_3A_BOOST = 2.5
-
-    KEYWORD_3A_MAP = {
-        '3a.6': {
-            'keywords': ['sonstige leistung', 'empfängerort', 'beratung', 'werbeleistung',
-                        'fernsehempfangsrecht', 'edv', 'datenverarbeitung', 'software',
-                        'managementleistung', 'rechtsanwalt', 'vertretung'],
-            'signal_words': ['leistungsort', 'schuldet', 'erstattung', 'b2b'],
-            'require_context': False,
-        },
-        '3a.9': {
-            'keywords': ['grundstück', 'gebäude', 'fassade', 'klimaanlage', 'wartung',
-                        'montage', 'serverstellplatz', 'liegenschaft', 'bauwerk',
-                        'demontage', 'sanierung', 'planung', 'planungsleistung'],
-            'signal_words': ['belegenheitsort', 'gelegen'],
-            'require_context': False,
-        },
-        '3a.11': {
-            'keywords': ['seminar', 'schulung', 'fortbildung', 'unterricht', 'wissenschaftlich',
-                        'fachseminar', 'lehrgang'],
-            'signal_words': ['tätigkeitsort'],
-            'require_context': False,
-        },
-        '3a.11a': {
-            'keywords': ['konzert', 'veranstaltung', 'kulturell', 'eintrittsberechtigung',
-                        'eintritt', 'festival', 'messe'],
-            'signal_words': ['veranstaltungsort'],
-            'require_context': False,
-        },
-        '3a.12': {
-            'keywords': ['dienstwagen', 'firmenwagen', 'beförderungsmittel', 'fahrzeug',
-                        'vermietung', 'überlassung', 'kfz', 'bus', 'tonstudio'],
-            'signal_words': ['kurzfristig', 'nicht kurzfristig', 'übergabeort'],
-            'require_context': False,
-        },
-        '3a.13': {
-            'keywords': ['telekommunikation', 'mobilfunk', 'elektronisch', 'digital',
-                        'download', 'streaming'],
-            'signal_words': ['nichtunternehmer', 'privatperson', 'wohnsitz'],
-            'require_context': True,
-        },
-        '3a.1a': {
-            'keywords': ['privathaushalt', 'dienstnehmer', 'unentgeltlich', 'eigenverbrauch',
-                        'personal', 'privatnutzung', 'aufmerksamkeit'],
-            'signal_words': ['gleichgestellt'],
-            'require_context': False,
-        },
-        '3a.4': {
-            'keywords': ['besorgung', 'eigenen namen', 'reiseleistung', 'weiterverrechnung'],
-            'signal_words': ['besorgungsleistung'],
-            'require_context': False,
-        },
-        '3a.2': {
-            'keywords': ['tausch', 'gegenleistung', 'tauschähnlich'],
-            'signal_words': ['tauschähnlicher umsatz'],
-            'require_context': False,
-        },
-    }
-
-    def _apply_keyword_boost_3a(
-        self, query: str, candidates: List[RetrievalResult]
-    ) -> List[RetrievalResult]:
-        """Boost § 3a chunks based on keyword matching."""
-        query_lower = query.lower()
-
-        matched_abs = []
-        for abs_key, config in self.KEYWORD_3A_MAP.items():
-            kw_hits = sum(1 for kw in config['keywords'] if kw in query_lower)
-            sig_hits = sum(1 for sw in config['signal_words'] if sw in query_lower)
-            if kw_hits >= 1 or sig_hits >= 1:
-                if config.get('require_context'):
-                    context_words = ['privatperson', 'nichtunternehmer', 'privat',
-                                    'wohnsitz', 'konsument', 'endverbraucher']
-                    if not any(cw in query_lower for cw in context_words):
-                        continue
-                matched_abs.append(abs_key)
-
-        if not matched_abs:
-            return candidates
-
-        print(f"  § 3a keyword-Boost: {matched_abs}")
-
-        # Boost also existing § 3a chunks
-        candidate_ids = {r.chunk_id for r in candidates}
-        for r in candidates:
-            if r.chunk.ref.paragraph != '3a':
-                continue
-            chunk_abs = r.chunk.ref.absatz
-            if not chunk_abs:
-                continue
-            for abs_key in matched_abs:
-                target_abs = abs_key.split('.')[1]
-                if chunk_abs == target_abs:
-                    r.combined_score *= self.KEYWORD_3A_BOOST
-                    r.boost_reason = (r.boost_reason + ", " if r.boost_reason else "") + f"kw_3a_{abs_key}"
-
-        # Inject missing § 3a chunks
-        injected = 0
-        for abs_key in matched_abs:
-            target_abs = abs_key.split('.')[1]
-            has_match = any(
-                r.chunk.ref.paragraph == '3a' and r.chunk.ref.absatz == target_abs
-                for r in candidates
-            )
-            if has_match:
-                continue
-            for chunk in self.store.get_by_paragraph('3a'):
-                if chunk.ref.level == ChunkLevel.PARAGRAPH:
-                    continue
-                if chunk.ref.absatz == target_abs and chunk.chunk_id not in candidate_ids:
-                    if chunk.source_type in (SourceType.USTG, SourceType.ANHANG):
-                        candidates.append(RetrievalResult(
-                            chunk=chunk,
-                            dense_score=0.0, sparse_score=0.0,
-                            combined_score=0.75,
-                            boost_reason=f"kw_inject_3a_{abs_key}",
-                        ))
-                        candidate_ids.add(chunk.chunk_id)
-                        injected += 1
-
-        if injected:
-            print(f"   Injected {injected} § 3a chunks via keyword boost")
 
         return candidates
 
@@ -948,7 +834,9 @@ class HybridRetriever:
 
         for r in candidates:
             boost = r.boost_reason or ""
-            if r.chunk.source_type == SourceType.USTG:
+            # THESIS CHANGE (multi-law): the "UStG" bucket now holds all statutes
+            # (was: == SourceType.USTG); Anhang and UStR are handled as before.
+            if r.chunk.source_type.is_statute and r.chunk.source_type != SourceType.ANHANG:
                 is_injected = (
                     r.combined_score <= 0.11 and
                     r.rerank_score is None and
@@ -989,7 +877,8 @@ class HybridRetriever:
         _add(ustg_explicit, ustg_remaining)
         _add(ustg_other, ustg_remaining)
 
-        n_ustg_total = sum(1 for r in final if r.chunk.source_type == SourceType.USTG)
+        n_ustg_total = sum(1 for r in final if r.chunk.source_type.is_statute
+                           and r.chunk.source_type != SourceType.ANHANG)
 
         ustr_remaining = self.MAX_USTR - n_ustr_linked
         _add(ustr_linked, ustr_remaining)
@@ -1008,7 +897,7 @@ class HybridRetriever:
             all_remaining.sort(key=lambda r: r.combined_score, reverse=True)
             _add(all_remaining, remaining_budget)
 
-        print(f"   Balance: UStG={n_ustg_total} (explicit={n_ustg_explicit}), "
+        print(f"   Balance: Statutes={n_ustg_total} (explicit={n_ustg_explicit}), "
               f"UStR={n_ustr_total} (linked={n_ustr_linked}), "
               f"Anhang={n_anhang}")
 
@@ -1040,7 +929,7 @@ class HybridRetriever:
                 continue
             # Expand UStG/Anhang §-level chunks to Abs children
             if (chunk.ref.level == ChunkLevel.PARAGRAPH and 
-                chunk.source_type in (SourceType.USTG, SourceType.ANHANG)): 
+                chunk.source_type.is_statute):   # THESIS CHANGE: was "in (USTG, ANHANG)"
             # Find Abs-level children for this paragraph
                 children = self.store.get_children(chunk.chunk_id)
                 abs_children = [c for c in children if c.ref.level == ChunkLevel.ABSATZ]
@@ -1105,7 +994,9 @@ class HybridRetriever:
         ustr_para_count: dict = {}
 
         for r in results:
-            key = r.chunk.ref.paragraph
+            # THESIS CHANGE (multi-law): count per law AND §, so § 4 EStG and
+            # § 4 UStG do not share one quota (was: key = paragraph number only)
+            key = (r.chunk.source_type, r.chunk.ref.paragraph)
             if r.chunk.source_type == SourceType.USTR:
                 count = ustr_para_count.get(key, 0)
                 if count < 2:  # Max 2 UStR per paragraph
@@ -1124,21 +1015,23 @@ class HybridRetriever:
 
         return (primary + tail)[:top_k]
 
-    # Paragraphs that are "general background" and almost never the main norm, LLM sees them in context and cites them even when they not the answer, so only include if explicitly in query.
-    NOISE_PARAGRAPHS = {'1', '23', '27', '28'}
+    @staticmethod
+    def _truncate(text: str, max_chars: int = 3000) -> str:
+        """THESIS CHANGE: same rule as UStRParser._truncate_at_sentence in parsers.py."""
+        if len(text) <= max_chars:
+            return text
+        cutoff = text.rfind('. ', 0, max_chars)
+        return (text[:cutoff + 1] if cutoff > 0 else text[:max_chars]) + " [...]"
 
     def get_context_for_llm(self, results: List[RetrievalResult], explicit_paras: set = None) -> tuple:
-        """Format retrieval results as structured context for the LLM. Filter out paragraphs like §1, §23, §27, §28 unless they
-        were explicitly referenced in the query."""
-        if explicit_paras is None:
-            explicit_paras = set()
-        
-        # Remove noise paragraphs from UStG results
-        noise_to_remove = self.NOISE_PARAGRAPHS - explicit_paras
-        
+        """Format retrieval results as structured context for the LLM.
+        THESIS CHANGE (VAT rule removed): the original hid the "noise
+        paragraphs" §§ 1, 23, 27, 28 UStG from the LLM unless the question
+        named them. explicit_paras is kept only so existing callers still work."""
+        # THESIS CHANGE (multi-law): all statutes (was: == SourceType.USTG)
         ustg_results = [r for r in results 
-                       if r.chunk.source_type == SourceType.USTG
-                       and r.chunk.ref.paragraph not in noise_to_remove]
+                       if r.chunk.source_type.is_statute
+                       and r.chunk.source_type != SourceType.ANHANG]
         anhang_results = [r for r in results if r.chunk.source_type == SourceType.ANHANG]
         ustr_results = [r for r in results if r.chunk.source_type == SourceType.USTR]
 
@@ -1147,12 +1040,15 @@ class HybridRetriever:
         source_map = {}
 
         if ustg_results:
-            parts.append("LEGAL BASIS (UStG 1994)🏛️")
+            parts.append("LEGAL BASIS 🏛️")   # THESIS CHANGE: was "LEGAL BASIS (UStG 1994)"
             for r in ustg_results:
                 parts.append(f"[{source_num}] {r.chunk.citation}")
                 if r.chunk.title:
                     parts.append(f"    ({r.chunk.title})")
-                parts.append(f"    {r.chunk.text_with_context or r.chunk.text}")
+                # THESIS CHANGE: cut very long chunks at a sentence end (3000
+                # characters, the limit the original applies to UStR chunks).
+                # A few §§ in ASVG/EStG are much longer than anything in the UStG.
+                parts.append(f"    {self._truncate(r.chunk.text_with_context or r.chunk.text)}")
                 if r.boost_reason:
                     parts.append(f"    [Match: {r.boost_reason}]")
                 parts.append("")

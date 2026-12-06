@@ -1,0 +1,15 @@
+# Krupalek's packages (from his README)
+striprtf
+rank-bm25
+langchain-community>=0.3,<0.5   # 0.4.2 tested; the package is being retired, so do not take a newer major version
+faiss-cpu
+sentence-transformers
+openai
+beautifulsoup4
+torch
+numpy
+
+# added for the thesis adaptation
+pypdf==7.0.0     # MUST match judge-evaluation/.venv: another version can extract slightly different text
+pandas
+requests

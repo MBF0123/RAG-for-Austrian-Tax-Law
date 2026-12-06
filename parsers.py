@@ -1,4 +1,10 @@
 """
+ADAPTED FOR THE BACHELOR THESIS "LLM-as-a-Judge for Legal RAG Evaluation" (Marco Barros Falcon, WU).
+Original: Philipp Krupalek, RAG-for-Austrian-Tax-Law (Krupalek 2026),
+https://github.com/philippkrupalek/RAG-for-Austrian-Tax-Law, commit c589a76.
+Changed in this file: RIS PDFs are read through pdf_loader.py; small changes for law structures the UStG does not have.
+Every changed place is marked with "THESIS CHANGE"; the full list is in README_ADAPTATION.md.
+--- original header follows ---
 parsers.py
 
 Parser for UStG, Anhang (Annex), and UStR
@@ -51,12 +57,16 @@ class UStGParser:
     """
     
     # Patterns
-    PAT_PARAGRAPH = re.compile(r'^§\s*(\d+[a-z]?)\.\s+(.*)', re.DOTALL)
+    # THESIS CHANGE: \s* instead of \s+, so a line that is only "§ 124b." (its
+    # text starts on the next line with Ziffer 1) also opens a new §
+    PAT_PARAGRAPH = re.compile(r'^§\s*(\d+[a-z]?)\.\s*(.*)', re.DOTALL)
     PAT_ARTIKEL = re.compile(r'^Art(?:ikel)?\.?\s+(\d+[a-z]?)\b[\.\s]*(.*)', re.DOTALL)
     # valid Absatz identifiers: § 19 Abs. 1a, § 3a Abs. 11a, § 11 Abs. 1a
     PAT_ABSATZ = re.compile(r'^\s*\((\d+[a-z]?)\)\s*(.*)', re.DOTALL)
     # (?!\d{4}[\.\s]) vPrevents matches before 4-digit years.
-    PAT_ZIFFER = re.compile(r'^\s*(\d{1,2})\.\s+(?!\d{4}[\.\s])(.*)', re.DOTALL)
+    # THESIS CHANGE: up to three digits and an optional letter ("123.", "4a."),
+    # because EStG and ASVG have longer lists than the UStG (was: \d{1,2})
+    PAT_ZIFFER = re.compile(r'^\s*(\d{1,3}[a-z]?)\.\s+(?!\d{4}[\.\s])(.*)', re.DOTALL)
     PAT_LITERA = re.compile(r'^\s*([a-z]{1,2})\)\s+(.*)', re.DOTALL)
     PAT_SUB_LITERA = re.compile(r'^\s*(aa|bb|cc|dd|ee)\)\s+(.*)', re.DOTALL)
     
@@ -80,8 +90,22 @@ class UStGParser:
         # For appending continuation lines
         self._last_chunk_id: Optional[str] = None
     
-    def parse(self, rtf_path: str) -> ChunkStore:
+    def parse(self, rtf_path: str, text_cache_dir: Optional[str] = None) -> ChunkStore:
         """Parse RTF file and return ChunkStore"""
+        # THESIS CHANGE: RIS PDFs. pdf_loader turns the PDF into the same line
+        # format as the RTF export; the lines then go through the unchanged
+        # _process_line below.
+        if str(rtf_path).lower().endswith('.pdf'):
+            if not Path(rtf_path).exists():
+                print(f"File not found: {rtf_path}")
+                return self.store
+            from pdf_loader import load_pdf_lines
+            for line in load_pdf_lines(rtf_path, cache_dir=text_cache_dir):
+                self._process_line(line)
+            self._build_context_texts()
+            self._link_hierarchy()
+            return self.store
+
         if not RTF_AVAILABLE:
             print("striprtf required for RTF parsing")
             return self.store
@@ -115,7 +139,8 @@ class UStGParser:
         
         # Try matching in order of hierarchy
         # §-Paragraph/Article
-        match = self.PAT_PARAGRAPH.match(stripped) if self.source_type == SourceType.USTG else None
+        # THESIS CHANGE: every law except the Anhang uses "§" (was: == SourceType.USTG)
+        match = self.PAT_PARAGRAPH.match(stripped) if self.source_type != SourceType.ANHANG else None
         if not match:
             match = self.PAT_ARTIKEL.match(stripped) if self.source_type == SourceType.ANHANG else None
         if not match and self.source_type == SourceType.USTG:
@@ -198,8 +223,11 @@ class UStGParser:
             return
         
         # digits 1., 2. etc.
+        # THESIS CHANGE: also accept a Ziffer directly under a § that has no
+        # Absätze (e.g. § 22, § 23, § 29 EStG, § 5 KStG). In the UStG almost
+        # every Ziffer sits inside an Absatz, so the original required one.
         match = self.PAT_ZIFFER.match(stripped)
-        if match and self._current_abs:
+        if match and self._current_para:
             ziff_num = match.group(1)
             rest = match.group(2).strip()
 
@@ -214,7 +242,9 @@ class UStGParser:
                 text=text,
                 title=self._current_title,
                 parent_id=self._make_parent_ref().canonical_id,
-                intro_sentence=self._get_intro_sentence(self._abs_intro_lines),
+                # THESIS CHANGE: without an Absatz, the opening sentence of the § is the intro
+                intro_sentence=self._get_intro_sentence(
+                    self._abs_intro_lines if self._current_abs else self._para_intro_lines),
             )
             self.store.add(chunk)
             self._last_chunk_id = chunk.chunk_id
@@ -224,7 +254,8 @@ class UStGParser:
         
         # Litera a), b), etc.
         match = self.PAT_LITERA.match(stripped)
-        if match and self._current_abs:
+        # THESIS CHANGE: "or self._current_ziff" (litera under a Ziffer that has no Absatz)
+        if match and (self._current_abs or self._current_ziff):
             lit = match.group(1)
             rest = match.group(2).strip()
             
@@ -236,7 +267,8 @@ class UStGParser:
                 text = f"{lit}) {rest}"
                 
                 # Combine Absatz-Intro + Ziffer-Intro
-                combined_intro = self._get_intro_sentence(self._abs_intro_lines)
+                combined_intro = self._get_intro_sentence(
+                    self._abs_intro_lines if self._current_abs else self._para_intro_lines)
                 ziff_intro = self._get_intro_sentence(self._ziff_intro_lines)
                 if ziff_intro:
                     combined_intro = f"{combined_intro} → {ziff_intro}" if combined_intro else ziff_intro
@@ -361,7 +393,7 @@ class UStGParser:
         - lit chunks: Abs-Intro + Z-Intro + lit-Text
         """
         for chunk in self.store.all_chunks():
-            if chunk.source_type not in (SourceType.USTG, SourceType.ANHANG):
+            if not chunk.source_type.is_statute:   # THESIS CHANGE: was "not in (USTG, ANHANG)"
                 continue
 
             level = chunk.ref.level
@@ -596,6 +628,8 @@ def parse_all_sources(
     ustg_path: Optional[str] = None,
     anhang_path: Optional[str] = None,
     ustr_path: Optional[str] = None,
+    law_pdfs: Optional[Dict[SourceType, str]] = None,
+    text_cache_dir: Optional[str] = None,
 ) -> ChunkStore:
     """
     Parse all sources and return a unified ChunkStore.
@@ -616,6 +650,20 @@ def parse_all_sources(
         stats = ustg_store.stats()
         print(f"   {stats['total']} chunks | Levels: {stats['by_level']}")
     
+    # THESIS CHANGE: parse the statutes of the thesis corpus (RIS PDFs),
+    # one after the other, with the same parser class as the UStG.
+    for source_type, pdf_path in (law_pdfs or {}).items():
+        if not Path(pdf_path).exists():
+            print(f"   {source_type.value}: file not found: {pdf_path}")
+            continue
+        print(f"Parsing {source_type.value} ({Path(pdf_path).name})...")
+        parser = UStGParser(source_type=source_type)
+        law_store = parser.parse(str(pdf_path), text_cache_dir=text_cache_dir)
+        for chunk in law_store.all_chunks():
+            combined_store.add(chunk)
+        stats = law_store.stats()
+        print(f"   {stats['total']} chunks | Levels: {stats['by_level']}")
+
     # Parse Anhang
     if anhang_path and Path(anhang_path).exists():
         print("Parsing Anhang (Binnenmarkt)...")
@@ -667,7 +715,7 @@ def _merge_short_chunks(store: ChunkStore, min_length: int = MIN_CHUNK_LENGTH) -
         c for c in store.all_chunks()
         if (len(c.text.strip()) < min_length 
             and c.parent_id 
-            and c.source_type in (SourceType.USTG, SourceType.ANHANG)
+            and c.source_type.is_statute   # THESIS CHANGE: was "in (USTG, ANHANG)"
             and c.ref.level != ChunkLevel.ABSATZ)  # don't merge Abs chunks
     ]
     
@@ -693,3 +741,18 @@ def _merge_short_chunks(store: ChunkStore, min_length: int = MIN_CHUNK_LENGTH) -
         merged_count += 1
     
     return merged_count
+
+
+def load_thesis_corpus() -> ChunkStore:
+    """THESIS CHANGE: parse the thesis corpus.
+    - the 13 statutes as RIS PDFs (config.LAW_PDF_PATHS), UStG included
+    - Krupalek's Anhang (Binnenmarktregelung, RTF), which RIS publishes
+      separately and which is not part of the UStG PDF
+    Not loaded: his UStG RTF (replaced by the PDF, so that all laws have the
+    same version date) and the UStR guidelines (VAT only, not in his repository)."""
+    from config import ANHANG_RTF_PATH, LAW_PDF_PATHS, LAW_TEXT_CACHE
+    return parse_all_sources(
+        anhang_path=str(ANHANG_RTF_PATH) if ANHANG_RTF_PATH.exists() else None,
+        law_pdfs={SourceType(law): str(path) for law, path in LAW_PDF_PATHS.items()},
+        text_cache_dir=str(LAW_TEXT_CACHE),
+    )

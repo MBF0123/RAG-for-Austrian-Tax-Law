@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+# rebuilt automatically
+index_cache/
+law_text_cache/
+# large and rebuilt by "thesis_run.py --check"
+thesis_outputs/check_prompts_*.jsonl
+# private working notes, not part of the repository
+NOTES_PRIVATE.md
+_to_delete/

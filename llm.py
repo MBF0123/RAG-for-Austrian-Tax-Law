@@ -1,4 +1,10 @@
 """
+ADAPTED FOR THE BACHELOR THESIS "LLM-as-a-Judge for Legal RAG Evaluation" (Marco Barros Falcon, WU).
+Original: Philipp Krupalek, RAG-for-Austrian-Tax-Law (Krupalek 2026),
+https://github.com/philippkrupalek/RAG-for-Austrian-Tax-Law, commit c589a76.
+Changed in this file: chat_completion() for a local Ollama model; VAT-specific parts of the prompt removed.
+Every changed place is marked with "THESIS CHANGE"; the full list is in README_ADAPTATION.md.
+--- original header follows ---
 llm.py - LLM Integration for UStG RAG
 
 Multi-Model Support:
@@ -30,6 +36,52 @@ def get_client(model_config: ModelConfig) -> OpenAI:
 def get_llm_client() -> OpenAI:
     """Create DeepSeek client"""
     return get_client(DEEPSEEK_V3)
+
+
+def chat_completion(client: OpenAI, model_config: ModelConfig, messages: List[Dict]) -> Dict:
+    """THESIS CHANGE: one chat call, for an API model or a local Ollama model.
+
+    - model_config.num_ctx is None: the original call through the
+      OpenAI-compatible API (DeepSeek, Groq, any paid API).
+    - model_config.num_ctx is set: Ollama's own /api/chat. Only this endpoint
+      accepts num_ctx (context window); the OpenAI-compatible endpoint of
+      Ollama ignores it and cuts long prompts without an error.
+    Returns the answer text plus token counts (to check nothing was cut)."""
+    if model_config.num_ctx:
+        import requests
+        host = model_config.base_url.rstrip("/")
+        if host.endswith("/v1"):
+            host = host[:-3]
+        options = {"temperature": model_config.temperature,
+                   "num_ctx": model_config.num_ctx,
+                   "num_predict": model_config.max_tokens}
+        if model_config.seed is not None:
+            options["seed"] = model_config.seed
+        r = requests.post(f"{host}/api/chat", timeout=900, json={
+            "model": model_config.model_string, "messages": messages,
+            "stream": False, "options": options})
+        r.raise_for_status()
+        data = r.json()
+        return {"content": data.get("message", {}).get("content") or "",
+                "prompt_tokens": data.get("prompt_eval_count"),
+                "completion_tokens": data.get("eval_count"),
+                "finish_reason": data.get("done_reason")}
+
+    kwargs = {}
+    if model_config.seed is not None:
+        kwargs["seed"] = model_config.seed
+    response = client.chat.completions.create(
+        model=model_config.model_string,
+        messages=messages,
+        temperature=model_config.temperature,
+        max_tokens=model_config.max_tokens,
+        **kwargs,
+    )
+    usage = getattr(response, "usage", None)
+    return {"content": response.choices[0].message.content or "",
+            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "completion_tokens": getattr(usage, "completion_tokens", None),
+            "finish_reason": response.choices[0].finish_reason}
 
 
 # citation extractor (for 2-pass retrieval)
@@ -208,16 +260,20 @@ class AnswerGenerator:
     """ Generates answers from retrieved context, also works with any OpenAI compatible API.
     """
     
-    SYSTEM_PROMPT = """Du beantwortest Umsatzsteuer-Fragen nach oesterreichischem Recht (UStG 1994, UStR 2000, UStG_Anhang) auf Basis des bereitgestellten Kontexts. 
+    # THESIS CHANGE: the prompt is Krupalek's, with the VAT-only parts removed
+    # and two additions for a corpus of several laws:
+    #   - first sentence: "Umsatzsteuer-Fragen ... (UStG 1994, UStR 2000,
+    #     UStG_Anhang)" -> tax law questions on the laws of the thesis corpus
+    #   - removed: the list of UStG norms not to cite (§ 1, § 2, § 23, § 27)
+    #   - removed: the block "LEISTUNGSORT-FRAGEN" (§ 3a Abs. 6/7/9/11/12/13)
+    #   - added in rule 2: name the law in every citation
+    # Unchanged: rules 1-4, "ERGEBNIS-BESTIMMUNG" and the a/b/c/d format.
+    SYSTEM_PROMPT = """Du beantwortest Fragen zum oesterreichischen Steuerrecht und angrenzenden Rechtsgebieten (EStG, UStG samt Anhang, KStG, GrEStG, BAO, UGB, ASVG, ABGB, KommStG, NoVAG, RKSV, Sachbezugswerteverordnung, InvPrG) auf Basis des bereitgestellten Kontexts. 
     Regeln fürs Zitieren (Strikt, ohne Ausnahmen befolgen):
     1. Zitiere nur die Normen, die den Sachverhalt DIREKT und UNMITTELBAR regeln.
     Zitiere NICHT:
-        -) § 1 (Steuerbarkeit), ist fast nie die Hauptnorm
-        -) § 2 (Unternehmerbegriff) — nur wenn der Unternehmerstatus selbst fraglich ist
-        -) § 23 (Kleinunternehmer) — nur wenn Kleinunternehmerregelung direkt gefragt
-        -) § 27 (Haftung/Fiskalvertreter) — nur wenn Haftung direkt gefragt
         -) Allgemeine Hintergrundnormen die nicht die konkrete Frage beantworten
-    2. Zitiere immer, ohne Ausnahme, mit voller Granularitaet: '§ X Abs. Y Z n lit. a'. Niemals nur "§ 12" zitieren, immer den Absatz angeben sowie Zeile (Z) und litera (zum Beispiel "a"), falls juristisch korrekt.
+    2. Zitiere immer, ohne Ausnahme, mit voller Granularitaet und mit dem Gesetz: '§ X Abs. Y Z n lit. a EStG'. Niemals nur "§ 12" zitieren, immer den Absatz angeben sowie Zeile (Z) und litera (zum Beispiel "a"), falls juristisch korrekt.
     Falls es juristisch nicht richtig waere, muss natürlich keine zusaetzliche Hierarchiestufe wie Zeile oder lit. angegeben werden.!
     3. Bei Artikeln des Anhangs: "Art. X Abs. Y" verwenden (NICHT §).
     4. Nur so viele Normzitate wie notwendig pro Antwort. Weniger ist besser.
@@ -226,15 +282,6 @@ class AnswerGenerator:
     - Pruefe ob die Voraussetzungen der Norm im konkreten Sachverhalt ERFUELLT sind.
     - Wenn eine Norm einen Anspruch gewaehrt und der Sachverhalt keinen konkreten Ausschlussgrund nennt: Ergebnis ist JA (Anspruch besteht), nicht "Nein weil theoretische Ausschlussgruende im Gesetz stehen"
     - Ausschlussgruende nur anwenden wenn sie im Sachverhalt tatsaechlich vorliegen. Im Zweifel: Wenn der Sachverhalt die Grundvoraussetzung erfuellt, dann JA.
-
-    LEISTUNGSORT-FRAGEN:
-    - § 3a Abs. 6: B2B-Grundregel Empfaengerort
-    - § 3a Abs. 7: B2C-Grundregel → Unternehmerort  
-    - § 3a Abs. 9: Grundstueck → Belegenheitsort
-    - § 3a Abs. 11: Veranstaltungen/Seminare → Taetigkeitsort
-    - § 3a Abs. 12: Befoerderungsmittel → Uebergabeort
-    - § 3a Abs. 13: Elektronische Leistungen → Empfaengerort
-    - Immer die speziellere Regel vor der allgemeinen pruefen, falls diese nicht zutrifft, kann natuerlich die allgemeine genommen werden..
 
     Format:
     a) Sachverhalt (1 Satz)
@@ -252,7 +299,7 @@ Beantworte praezise (a/b/c/d).
 WICHTIG: 
 -) Zitiere nicht mehr und nicht weniger als die notwendigen Normen mit voller Granularitaet (§ X Abs. Y Z n lit. a).
 -) Bei Artikeln: "Art. X Abs. Y" verwenden.  
--) KEINE allgemeinen Hintergrundnormen zitieren (§ 1, § 2, § 23, § 27).
+-) KEINE allgemeinen Hintergrundnormen zitieren.
 -) Wenn der Sachverhalt die Grundvoraussetzung erfuellt und kein konkreter Ausschlussgrund vorliegt, dann ist das Ergebnis JA."""
 
     BASELINE_PROMPT = """Du beantwortest Umsatzsteuer-Fragen nach österreichischem Recht (UStG 1994, UStR 2000)
@@ -299,25 +346,27 @@ d) Ergebnis: Ja / Nein / [konkretes Ergebnis] mit kurzer Begründung und Normzit
         prompt = self.ANSWER_PROMPT.format(context=context, query=query)
         
         try:
-            response = self.client.chat.completions.create(
-                model=self.model_config.model_string,
-                messages=[
-                    {"role": "system", "content": self.SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=self.model_config.temperature,
-                max_tokens=self.model_config.max_tokens,
-            )
+            # THESIS CHANGE: the call goes through chat_completion() (see top
+            # of file) so that a local Ollama model can be used; token counts
+            # are returned as well.
+            response = chat_completion(self.client, self.model_config, [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ])
             
             return {
-                'answer': response.choices[0].message.content,
+                'answer': response['content'],
                 'source_map': source_map,
+                'prompt_tokens': response['prompt_tokens'],
+                'completion_tokens': response['completion_tokens'],
+                'finish_reason': response['finish_reason'],
             }
         
         except Exception as e:
             return {
                 'answer': f" LLM Error: {e}",
                 'source_map': source_map,
+                'error': str(e),   # THESIS CHANGE: lets the caller tell an error from an answer
             }
     
     def generate_baseline(self, query: str) -> Dict:
