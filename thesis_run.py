@@ -28,6 +28,11 @@ from pathlib import Path
 
 import pandas as pd
 
+# On a Mac, FAISS and PyTorch each bring their own OpenMP library; together they
+# crash (segmentation fault) at the first search. One thread avoids the clash.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 sys.path.insert(0, str(Path(__file__).parent))
 import config      # config.py (this folder): paths and model settings, used as config.<NAME>
 

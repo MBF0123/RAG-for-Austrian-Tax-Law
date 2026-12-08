@@ -78,6 +78,7 @@ for q in load_questions().itertuples():
                                                   for k in (5, 10, 25)}})
 res = pd.DataFrame(rows)
 mode = "bm25" if args.bm25_only else "hybrid"
+config.THESIS_OUT_DIR.mkdir(exist_ok=True)
 res.to_csv(config.THESIS_OUT_DIR / f"retrieval_check_{mode}.csv", index=False)
 print(f"3. Retrieval ({mode}), {len(res)} questions: a cited paragraph is among the top "
       + ", ".join(f"{k}: {res[f'hit@{k}'].mean():.1%}" for k in (5, 10, 25)))
